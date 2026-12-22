@@ -13,6 +13,11 @@ description: Operate a running MediaSync115 (MS115) instance through its HTTP AP
 
 用户提到 MS115、MediaSync115、找片、搜资源、转存、订阅、归档、STRM、缺集、Emby/飞牛同步时使用。
 
+## 安装
+
+若当前环境还没有本 Skill，按 [AGENT_INSTALL.md](AGENT_INSTALL.md) 从公开仓库安装：
+https://github.com/wangsy1007/MediaSync115/tree/master/skills/ms115
+
 ## 准备
 
 1. 确认实例可访问：`python3 scripts/ms115 health`

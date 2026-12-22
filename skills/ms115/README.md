@@ -2,7 +2,11 @@
 
 给 Cursor / Claude / Codex 等智能体使用的 MediaSync115 操作 Skill。通过 HTTP API 完成搜索、资源、转存、订阅、归档、STRM 和同步，不修改密码、Cookie、API Key 等敏感信息。
 
-## 安装
+## 喂给 Agent 安装
+
+把 [AGENT_INSTALL.md](AGENT_INSTALL.md) 里的整段文字复制给智能体，即可自动下载并安装本 Skill。
+
+## 手动安装
 
 把本目录复制到智能体的 skills 目录，例如：
 
