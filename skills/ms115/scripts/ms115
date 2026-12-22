@@ -216,7 +216,11 @@ class Client:
             if filtered:
                 url += ("&" if "?" in url else "?") + urllib.parse.urlencode(filtered, doseq=True)
         data = None
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "MediaSync115-Skill/1.0",
+            "X-MS115-Client": "skill",
+        }
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"

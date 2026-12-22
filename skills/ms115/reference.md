@@ -1,6 +1,6 @@
 # MediaSync115 API 参考
 
-基址默认 `http://127.0.0.1:9008`。除登录、健康检查和播放直链外，`/api/*` 需要会话 Cookie `mediasync_session`。
+基址默认 `http://127.0.0.1:9008`。除登录、健康检查和播放直链外，`/api/*` 需要会话 Cookie `mediasync_session`。CLI 请求会带上 `User-Agent: MediaSync115-Skill/1.0` 和 `X-MS115-Client: skill`，便于在日志中心识别 Skill 调用。
 
 CLI 会拦截敏感写操作。下列清单用于 `scripts/ms115 api`。
 
