@@ -22,7 +22,7 @@
   <img width="280" height="280" alt="Telegram 群二维码" src="https://github.com/user-attachments/assets/19c930cc-3a3a-4ba4-b2bb-b9703982efce" />
 </p>
 
-> **说明**：本仓库现仅保留项目说明文档。应用以 Docker 镜像形式发布与更新，请通过 [Docker Hub](https://hub.docker.com/r/wangsy1007/mediasync115) 拉取使用。
+> **说明**：本仓库现仅保留项目说明文档。应用以 Docker 镜像形式发布与更新，请通过 [Docker Hub](https://hub.docker.com/r/wangsy1007/mediasync115) 拉取使用。智能体可通过 [`skills/ms115`](skills/ms115) 操作已部署实例。
 
 ---
 
@@ -277,6 +277,24 @@ docker compose -f compose.nas.pansou.yaml up -d
 - UI：`http://127.0.0.1:5173`
 - Emby 代理：`http://127.0.0.1:8099`
 - API 文档：`http://127.0.0.1:9008/api/docs`
+
+---
+
+## 智能体 Skill
+
+仓库提供全功能操作 Skill：[skills/ms115](skills/ms115)。它通过已部署实例的 HTTP API 完成搜索、找资源、转存、离线、订阅、归档、STRM、网盘文件、同步、日志和定时任务。
+
+不能修改登录密码、115 Cookie、各类 API Key / Token 等敏感信息。这些请在 Web 设置页自行填写。
+
+```bash
+export MS115_BASE_URL=http://127.0.0.1:9008
+export MS115_USERNAME=admin
+export MS115_PASSWORD=password
+python3 skills/ms115/scripts/ms115 login
+python3 skills/ms115/scripts/ms115 search 沙丘
+```
+
+把 `skills/ms115` 复制到智能体 skills 目录后，即可用自然语言让助手操作 MS115。
 
 ---
 

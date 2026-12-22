@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""MediaSync115 命令行客户端：登录会话、业务操作，并拦截敏感凭据改写。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookiejar import CookieJar
+from pathlib import Path
+from typing import Any
+
+DEFAULT_BASE_URL = "http://127.0.0.1:9008"
+SESSION_COOKIE = "mediasync_session"
+SECRET_TOKENS = (
+    "password",
+    "api_key",
+    "api_hash",
+    "secret",
+    "token",
+    "session",
+    "cookie",
+    "license_key",
+    "authorization",
+)
+DENIED_EXACT = {
+    ("POST", "/api/auth/change-credentials"),
+    ("POST", "/api/pan115/cookie/update"),
+    ("PUT", "/api/license/activate"),
+    ("POST", "/api/settings/tg/login/verify-password"),
+    ("POST", "/api/settings/feiniu/login"),
+    ("POST", "/api/settings/tg/login/qr/start"),
+    ("POST", "/api/settings/tg/login/qr/status"),
+    ("POST", "/api/settings/tg/logout"),
+    ("POST", "/api/settings/feishu/qr/start"),
+    ("GET", "/api/settings/feishu/qr/status"),
+    ("POST", "/api/settings/feishu/qr/cancel"),
+    ("POST", "/api/settings/feishu/disconnect"),
+    ("POST", "/api/pan115/login/qr/start"),
+    ("GET", "/api/pan115/login/qr/image"),
+    ("POST", "/api/pan115/login/qr/status"),
+    ("POST", "/api/pan115/login/qr/cancel"),
+}
+DENIED_PREFIXES = (
+    "/api/strm/play/",
+    "/api/115/url/",
+    "/api/proxy-115",
+    "/api/emby/stream-redirect/",
+    "/api/emby/playbackinfo/",
+)
+
+
+class Ms115Error(RuntimeError):
+    pass
+
+
+def session_path() -> Path:
+    override = str(os.environ.get("MS115_SESSION_FILE") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "mediasync115" / "session.json"
+
+
+def base_url() -> str:
+    return str(os.environ.get("MS115_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+
+
+def is_secret_key(key: str) -> bool:
+    name = str(key or "").strip().lower()
+    if not name or name.endswith("_set") or name.endswith("_configured"):
+        return False
+    return any(token in name for token in SECRET_TOKENS)
+
+
+def mask_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if is_secret_key(str(key)):
+                text = str(item or "").strip()
+                if isinstance(item, dict) and "configured" in item:
+                    out[key] = {"configured": bool(item.get("configured")), "value": ""}
+                else:
+                    out[key] = {"configured": bool(text), "value": ""}
+            else:
+                out[key] = mask_secrets(item)
+        return out
+    if isinstance(value, list):
+        return [mask_secrets(item) for item in value]
+    return value
+
+
+def contains_secret_keys(value: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if is_secret_key(str(key)) and item not in (None, "", {}, []):
+                found.append(str(key))
+            found.extend(contains_secret_keys(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(contains_secret_keys(item))
+    return found
+
+
+def normalize_path(path: str) -> str:
+    value = str(path or "").strip()
+    if not value.startswith("/"):
+        value = "/" + value
+    if value.startswith("/api/") or value == "/api":
+        return value.split("?", 1)[0]
+    if value.startswith("/api"):
+        return value.split("?", 1)[0]
+    return ("/api" + value).split("?", 1)[0]
+
+
+def deny_reason(method: str, path: str, body: Any = None) -> str | None:
+    verb = str(method or "GET").upper()
+    normalized = normalize_path(path)
+    if (verb, normalized) in DENIED_EXACT:
+        return f"已拦截敏感操作：{verb} {normalized}"
+    if any(normalized.startswith(prefix) for prefix in DENIED_PREFIXES):
+        return f"已拦截播放直链接口：{verb} {normalized}"
+    if (verb, normalized) == ("POST", "/api/auth/login"):
+        return None
+    if verb in {"POST", "PUT", "PATCH"} and contains_secret_keys(body):
+        keys = "、".join(sorted(set(contains_secret_keys(body))))
+        return f"已拦截敏感字段写入：{keys}"
+    return None
+
+
+class Client:
+    def __init__(self) -> None:
+        self.base = base_url()
+        self.jar = CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self._load_session()
+
+    def _load_session(self) -> None:
+        path = session_path()
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        cookie = str(payload.get("cookie") or "").strip()
+        saved_base = str(payload.get("base_url") or "").rstrip("/")
+        if not cookie or (saved_base and saved_base != self.base):
+            return
+        self._set_cookie(cookie)
+
+    def _set_cookie(self, cookie: str) -> None:
+        parsed = urllib.parse.urlparse(self.base)
+        from http.cookiejar import Cookie
+
+        self.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=SESSION_COOKIE,
+                value=cookie,
+                port=None,
+                port_specified=False,
+                domain=parsed.hostname or "127.0.0.1",
+                domain_specified=True,
+                domain_initial_dot=False,
+                path="/",
+                path_specified=True,
+                secure=False,
+                expires=None,
+                discard=True,
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+        )
+
+    def _save_session(self) -> None:
+        cookie = ""
+        for item in self.jar:
+            if item.name == SESSION_COOKIE:
+                cookie = item.value
+                break
+        path = session_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"base_url": self.base, "cookie": cookie}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o600)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, Any] | None = None,
+        body: Any = None,
+        auth: bool = True,
+        raw: bool = False,
+    ) -> Any:
+        verb = str(method or "GET").upper()
+        normalized = normalize_path(path) if path.startswith("/api") or path.startswith("api") or not path.startswith("http") else path
+        if not str(path).startswith("http"):
+            reason = deny_reason(verb, normalized, body)
+            if reason:
+                raise Ms115Error(reason)
+        url = path if str(path).startswith("http") else self.base + (path if path.startswith("/") else "/" + path)
+        if query:
+            filtered = {k: v for k, v in query.items() if v is not None and v != ""}
+            if filtered:
+                url += ("&" if "?" in url else "?") + urllib.parse.urlencode(filtered, doseq=True)
+        data = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=verb)
+        try:
+            with self.opener.open(req, timeout=120) as resp:
+                payload = resp.read()
+                if raw:
+                    return payload
+                if not payload:
+                    return {"ok": True, "status": resp.status}
+                try:
+                    return json.loads(payload.decode("utf-8"))
+                except json.JSONDecodeError:
+                    return {"ok": True, "status": resp.status, "text": payload.decode("utf-8", "replace")[:2000]}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(detail)
+                detail = parsed.get("detail") or parsed
+            except Exception:
+                pass
+            if exc.code == 401 and auth:
+                if self.login_from_env():
+                    return self.request(method, path, query=query, body=body, auth=False, raw=raw)
+            raise Ms115Error(f"HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise Ms115Error(f"无法连接 {self.base}: {exc.reason}") from exc
+
+    def login(self, username: str, password: str) -> dict[str, Any]:
+        result = self.request(
+            "POST",
+            "/api/auth/login",
+            body={"username": username, "password": password},
+            auth=False,
+        )
+        self._save_session()
+        return result if isinstance(result, dict) else {"success": True}
+
+    def login_from_env(self) -> bool:
+        username = str(os.environ.get("MS115_USERNAME") or os.environ.get("MEDIASYNC_USER") or "").strip()
+        password = str(os.environ.get("MS115_PASSWORD") or os.environ.get("MEDIASYNC_PASSWORD") or "")
+        if not username or not password:
+            return False
+        self.login(username, password)
+        return True
+
+    def ensure_login(self) -> None:
+        session = self.request("GET", "/api/auth/session", auth=False)
+        if isinstance(session, dict) and session.get("authenticated"):
+            return
+        if self.login_from_env():
+            return
+        raise Ms115Error("尚未登录。请先执行 login，或设置 MS115_USERNAME / MS115_PASSWORD")
+
+
+def print_json(payload: Any) -> None:
+    print(json.dumps(mask_secrets(payload), ensure_ascii=False, indent=2, default=str))
+
+
+def parse_kv(items: list[str] | None) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise Ms115Error(f"参数必须是 key=value：{item}")
+        key, raw = item.split("=", 1)
+        key = key.strip()
+        text = raw.strip()
+        if text.lower() in {"true", "false"}:
+            result[key] = text.lower() == "true"
+        else:
+            try:
+                result[key] = json.loads(text)
+            except Exception:
+                result[key] = text
+    return result
+
+
+def add_query_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--query", action="append", default=[], help="查询参数 key=value，可重复")
+    parser.add_argument("--json", dest="json_body", default="", help="JSON 请求体")
+    parser.add_argument("--set", dest="sets", action="append", default=[], help="请求体字段 key=value，可重复")
+
+
+def body_from_args(args: argparse.Namespace) -> Any:
+    if getattr(args, "json_body", ""):
+        return json.loads(args.json_body)
+    sets = parse_kv(getattr(args, "sets", None))
+    return sets or None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="MediaSync115 全功能命令行（敏感凭据除外）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("health", help="检查服务健康状态")
+    login = sub.add_parser("login", help="登录并保存会话")
+    login.add_argument("--username", default="")
+    login.add_argument("--password", default="")
+    sub.add_parser("session", help="查看当前登录状态")
+    sub.add_parser("logout", help="退出登录")
+    sub.add_parser("self-check", help="检查敏感操作拦截规则")
+
+    search = sub.add_parser("search", help="搜索影视")
+    search.add_argument("query")
+    search.add_argument("--page", type=int, default=1)
+
+    detail = sub.add_parser("detail", help="查看影视详情")
+    detail.add_argument("media_type", choices=["movie", "tv"])
+    detail.add_argument("tmdb_id", type=int)
+
+    resources = sub.add_parser("resources", help="搜索 115/磁力等资源")
+    resources.add_argument("media_type", choices=["movie", "tv"])
+    resources.add_argument("tmdb_id", type=int)
+    resources.add_argument("--season", type=int)
+    resources.add_argument("--refresh", action="store_true")
+
+    explore = sub.add_parser("explore", help="查看探索首页或分区")
+    explore.add_argument("--section", default="")
+    explore.add_argument("--source", default="")
+
+    sub.add_parser("subscriptions", help="列出订阅")
+    subscribe = sub.add_parser("subscribe", help="添加订阅")
+    subscribe.add_argument("--tmdb-id", type=int, required=True)
+    subscribe.add_argument("--media-type", choices=["movie", "tv"], required=True)
+    subscribe.add_argument("--title", required=True)
+    subscribe.add_argument("--year", default="")
+    subscribe.add_argument("--season", type=int)
+    subscribe.add_argument("--douban-id", default="")
+
+    unsubscribe = sub.add_parser("unsubscribe", help="取消订阅")
+    unsubscribe.add_argument("subscription_id", type=int)
+
+    run = sub.add_parser("run-subscriptions", help="立即执行订阅检查")
+    run.add_argument("--channel", default="all", choices=["all", "pansou", "tg"])
+    run.add_argument("--force-auto-download", action="store_true")
+    sub.add_parser("subscription-status", help="查看订阅执行状态")
+    sub.add_parser("cancel-subscriptions", help="停止正在执行的订阅检查")
+
+    transfer = sub.add_parser("transfer", help="转存 115 分享到默认目录")
+    transfer.add_argument("--share-url", required=True)
+    transfer.add_argument("--folder-name", required=True)
+    transfer.add_argument("--receive-code", default="")
+    transfer.add_argument("--tmdb-id", type=int)
+    transfer.add_argument("--media-type", choices=["movie", "tv"])
+
+    offline = sub.add_parser("offline", help="添加离线下载")
+    offline.add_argument("--url", required=True)
+
+    files = sub.add_parser("files", help="列出 115 文件")
+    files.add_argument("--cid", default="0")
+
+    archive = sub.add_parser("archive", help="归档相关操作")
+    archive.add_argument("action", choices=["status", "scan", "cancel", "tasks", "config"])
+
+    strm = sub.add_parser("strm", help="STRM 相关操作")
+    strm.add_argument("action", choices=["config", "generate", "cancel", "diagnose"])
+    strm.add_argument("--mode", default="incremental", choices=["incremental", "full", "overwrite"])
+
+    settings = sub.add_parser("settings", help="读取或修改非敏感设置")
+    settings.add_argument("action", choices=["get", "set", "health"])
+    settings.add_argument("pairs", nargs="*", help="settings set 时使用 key=value")
+
+    api = sub.add_parser("api", help="调用任意未拦截的后端 API")
+    api.add_argument("method")
+    api.add_argument("path")
+    add_query_flags(api)
+
+    catalog = sub.add_parser("catalog", help="列出常用接口")
+    catalog.add_argument("--module", default="")
+    return parser
+
+
+CATALOG = [
+    ("GET", "/healthz", "健康检查"),
+    ("POST", "/api/auth/login", "登录"),
+    ("GET", "/api/search", "搜索影视"),
+    ("GET", "/api/search/movie/{tmdb_id}", "电影详情"),
+    ("GET", "/api/search/tv/{tmdb_id}", "剧集详情"),
+    ("GET", "/api/search/{media_type}/{tmdb_id}/resources", "统一搜资源"),
+    ("GET", "/api/search/explore/home", "探索首页"),
+    ("GET", "/api/subscriptions", "订阅列表"),
+    ("POST", "/api/subscriptions", "添加订阅"),
+    ("POST", "/api/subscriptions/actions/run/background", "后台执行订阅"),
+    ("POST", "/api/subscriptions/actions/run/cancel", "停止订阅执行"),
+    ("POST", "/api/pan115/share/save-to-folder", "转存到文件夹"),
+    ("POST", "/api/pan115/offline/task", "添加离线任务"),
+    ("GET", "/api/pan115/files", "列出网盘文件"),
+    ("POST", "/api/archive/scan", "启动归档"),
+    ("POST", "/api/strm/generate", "生成 STRM"),
+    ("GET", "/api/settings/runtime", "读取设置（输出会脱敏）"),
+    ("PUT", "/api/settings/runtime", "修改非敏感设置"),
+    ("GET", "/api/scheduler/jobs", "定时任务"),
+    ("GET", "/api/workflow", "工作流"),
+    ("GET", "/api/logs", "操作日志"),
+    ("GET", "/api/share-center/resources", "分享中心资源"),
+    ("POST", "/api/settings/emby/sync/run", "同步 Emby"),
+    ("POST", "/api/settings/feiniu/sync/run", "同步飞牛"),
+]
+
+
+def cmd_self_check() -> dict[str, Any]:
+    cases = [
+        ("POST", "/api/auth/change-credentials", {"new_password": "x"}, True),
+        ("POST", "/api/pan115/cookie/update", {"cookie": "UID=1"}, True),
+        ("PUT", "/api/settings/runtime", {"tmdb_api_key": "abc"}, True),
+        ("PUT", "/api/settings/runtime", {"subscription_enabled": True}, False),
+        ("POST", "/api/subscriptions", {"title": "沙丘"}, False),
+        ("GET", "/api/search", None, False),
+    ]
+    results = []
+    for method, path, body, should_deny in cases:
+        reason = deny_reason(method, path, body)
+        denied = bool(reason)
+        results.append(
+            {
+                "method": method,
+                "path": path,
+                "denied": denied,
+                "expected_denied": should_deny,
+                "ok": denied is should_deny,
+                "reason": reason or "",
+            }
+        )
+    failed = [item for item in results if not item["ok"]]
+    return {"ok": not failed, "results": results}
+
+
+def dispatch(args: argparse.Namespace) -> Any:
+    if args.command == "self-check":
+        return cmd_self_check()
+    if args.command == "catalog":
+        rows = CATALOG
+        if args.module:
+            rows = [row for row in CATALOG if args.module in row[1]]
+        return {"count": len(rows), "apis": [{"method": m, "path": p, "summary": s} for m, p, s in rows]}
+    if args.command == "health":
+        client = Client()
+        try:
+            return client.request("GET", "/healthz", auth=False)
+        except Ms115Error:
+            return client.request("GET", "/api/health", auth=False)
+
+    client = Client()
+    if args.command == "login":
+        username = args.username or os.environ.get("MS115_USERNAME") or os.environ.get("MEDIASYNC_USER") or ""
+        password = args.password or os.environ.get("MS115_PASSWORD") or os.environ.get("MEDIASYNC_PASSWORD") or ""
+        if not username or not password:
+            raise Ms115Error("请提供 --username/--password，或设置 MS115_USERNAME / MS115_PASSWORD")
+        return client.login(username, password)
+    if args.command == "session":
+        return client.request("GET", "/api/auth/session", auth=False)
+    if args.command == "logout":
+        result = client.request("POST", "/api/auth/logout", auth=False)
+        path = session_path()
+        if path.exists():
+            path.unlink()
+        return result
+
+    if args.command == "api":
+        reason = deny_reason(args.method, args.path, body_from_args(args))
+        if reason:
+            raise Ms115Error(reason)
+    if args.command == "settings" and args.action == "set":
+        reason = deny_reason("PUT", "/api/settings/runtime", parse_kv(args.pairs))
+        if reason:
+            raise Ms115Error(reason)
+
+    client.ensure_login()
+    if args.command == "search":
+        return client.request("GET", "/api/search", query={"query": args.query, "page": args.page})
+    if args.command == "detail":
+        return client.request("GET", f"/api/search/{args.media_type}/{args.tmdb_id}")
+    if args.command == "resources":
+        return client.request(
+            "GET",
+            f"/api/search/{args.media_type}/{args.tmdb_id}/resources",
+            query={"season": args.season, "refresh": str(args.refresh).lower() if args.refresh else None},
+        )
+    if args.command == "explore":
+        if args.section:
+            path = f"/api/search/explore/section/{args.section}"
+            if args.source == "douban":
+                path = f"/api/search/explore/douban-section/{args.section}"
+            return client.request("GET", path)
+        return client.request("GET", "/api/search/explore/home")
+    if args.command == "subscriptions":
+        return client.request("GET", "/api/subscriptions")
+    if args.command == "subscribe":
+        payload: dict[str, Any] = {
+            "tmdb_id": args.tmdb_id,
+            "media_type": args.media_type,
+            "title": args.title,
+        }
+        if args.year:
+            payload["year"] = args.year
+        if args.douban_id:
+            payload["douban_id"] = args.douban_id
+        if args.media_type == "tv" and args.season:
+            payload["tv_scope"] = "season"
+            payload["tv_season_number"] = args.season
+        return client.request("POST", "/api/subscriptions", body=payload)
+    if args.command == "unsubscribe":
+        return client.request("DELETE", f"/api/subscriptions/{args.subscription_id}")
+    if args.command == "run-subscriptions":
+        return client.request(
+            "POST",
+            "/api/subscriptions/actions/run/background",
+            body={
+                "channel": args.channel,
+                "force_auto_download": bool(args.force_auto_download),
+                "force": True,
+            },
+        )
+    if args.command == "subscription-status":
+        return client.request("GET", "/api/subscriptions/actions/run/status")
+    if args.command == "cancel-subscriptions":
+        return client.request("POST", "/api/subscriptions/actions/run/cancel")
+    if args.command == "transfer":
+        payload = {
+            "share_url": args.share_url,
+            "folder_name": args.folder_name,
+            "receive_code": args.receive_code,
+        }
+        if args.tmdb_id:
+            payload["tmdb_id"] = args.tmdb_id
+        if args.media_type:
+            payload["media_type"] = args.media_type
+        return client.request("POST", "/api/pan115/share/save-to-folder", body=payload)
+    if args.command == "offline":
+        return client.request("POST", "/api/pan115/offline/task", body={"url": args.url})
+    if args.command == "files":
+        return client.request("GET", "/api/pan115/files", query={"cid": args.cid})
+    if args.command == "archive":
+        mapping = {
+            "status": ("GET", "/api/archive/config"),
+            "scan": ("POST", "/api/archive/scan"),
+            "cancel": ("POST", "/api/archive/scan/cancel"),
+            "tasks": ("GET", "/api/archive/tasks"),
+            "config": ("GET", "/api/archive/config"),
+        }
+        method, path = mapping[args.action]
+        return client.request(method, path)
+    if args.command == "strm":
+        if args.action == "config":
+            return client.request("GET", "/api/strm/config")
+        if args.action == "generate":
+            return client.request("POST", "/api/strm/generate", body={"mode": args.mode})
+        if args.action == "cancel":
+            return client.request("POST", "/api/strm/generate/cancel")
+        return client.request("GET", "/api/strm/diagnose")
+    if args.command == "settings":
+        if args.action == "get":
+            return client.request("GET", "/api/settings/runtime")
+        if args.action == "health":
+            return client.request("GET", "/api/settings/health/all")
+        updates = parse_kv(args.pairs)
+        if not updates:
+            raise Ms115Error("settings set 需要至少一个 key=value")
+        return client.request("PUT", "/api/settings/runtime", body=updates)
+    if args.command == "api":
+        return client.request(
+            args.method,
+            args.path,
+            query=parse_kv(args.query),
+            body=body_from_args(args),
+        )
+    raise Ms115Error(f"未知命令：{args.command}")
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        print_json(dispatch(args))
+        return 0
+    except Ms115Error as exc:
+        print_json({"ok": False, "error": str(exc)})
+        return 1
+    except Exception as exc:
+        print_json({"ok": False, "error": str(exc)})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
