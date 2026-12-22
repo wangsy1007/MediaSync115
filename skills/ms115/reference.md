@@ -96,6 +96,8 @@ CLI 会拦截敏感写操作。下列清单用于 `scripts/ms115 api`。
 
 `save-to-folder` 常用字段：`share_url`、`folder_name`、`receive_code`、`tmdb_id`、`media_type`。
 
+CLI 的 `search` / `detail` / `holdings` / `transfer` / `subscribe` 会核对飞牛、Emby、订阅和最近成功转存。已存在时返回 `needs_confirmation`，不要直接转存或订阅。
+
 ## 订阅
 
 | 方法 | 路径 | 说明 |

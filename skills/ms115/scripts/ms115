@@ -332,6 +332,13 @@ def build_parser() -> argparse.ArgumentParser:
     detail.add_argument("media_type", choices=["movie", "tv"])
     detail.add_argument("tmdb_id", type=int)
 
+    holdings = sub.add_parser("holdings", help="检查是否已在库、已转存或已订阅")
+    holdings.add_argument("media_type", choices=["movie", "tv"])
+    holdings.add_argument("tmdb_id", type=int)
+    holdings.add_argument("--title", default="")
+    holdings.add_argument("--folder-name", default="")
+    holdings.add_argument("--season", type=int)
+
     resources = sub.add_parser("resources", help="搜索 115/磁力等资源")
     resources.add_argument("media_type", choices=["movie", "tv"])
     resources.add_argument("tmdb_id", type=int)
@@ -350,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     subscribe.add_argument("--year", default="")
     subscribe.add_argument("--season", type=int)
     subscribe.add_argument("--douban-id", default="")
+    subscribe.add_argument("--force", action="store_true", help="用户确认后仍继续订阅")
 
     unsubscribe = sub.add_parser("unsubscribe", help="取消订阅")
     unsubscribe.add_argument("subscription_id", type=int)
@@ -364,8 +372,10 @@ def build_parser() -> argparse.ArgumentParser:
     transfer.add_argument("--share-url", required=True)
     transfer.add_argument("--folder-name", required=True)
     transfer.add_argument("--receive-code", default="")
-    transfer.add_argument("--tmdb-id", type=int)
-    transfer.add_argument("--media-type", choices=["movie", "tv"])
+    transfer.add_argument("--tmdb-id", type=int, required=True)
+    transfer.add_argument("--media-type", choices=["movie", "tv"], required=True)
+    transfer.add_argument("--title", default="")
+    transfer.add_argument("--force", action="store_true", help="用户确认后仍继续转存")
 
     offline = sub.add_parser("offline", help="添加离线下载")
     offline.add_argument("--url", required=True)
@@ -398,6 +408,8 @@ CATALOG = [
     ("GET", "/healthz", "健康检查"),
     ("POST", "/api/auth/login", "登录"),
     ("GET", "/api/search", "搜索影视"),
+    ("POST", "/api/search/feiniu/status-map", "飞牛入库标记"),
+    ("POST", "/api/search/emby/status-map", "Emby 入库标记"),
     ("GET", "/api/search/movie/{tmdb_id}", "电影详情"),
     ("GET", "/api/search/tv/{tmdb_id}", "剧集详情"),
     ("GET", "/api/search/{media_type}/{tmdb_id}/resources", "统一搜资源"),
@@ -449,6 +461,246 @@ def cmd_self_check() -> dict[str, Any]:
     return {"ok": not failed, "results": results}
 
 
+def _parse_extra(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _status_entry(payload: Any, media_type: str, tmdb_id: int) -> dict[str, Any]:
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    entry = items.get(f"{media_type}:{int(tmdb_id)}")
+    return entry if isinstance(entry, dict) else {}
+
+
+def _library_flags(emby: dict[str, Any], feiniu: dict[str, Any]) -> tuple[bool, list[str]]:
+    libraries: list[str] = []
+    if emby.get("exists_in_emby"):
+        libraries.append("emby")
+    if feiniu.get("exists_in_feiniu"):
+        libraries.append("feiniu")
+    return bool(libraries), libraries
+
+
+def _match_subscriptions(
+    rows: list[Any], tmdb_id: int, media_type: str, season: int | None = None
+) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        if int(item.get("tmdb_id") or 0) != int(tmdb_id):
+            continue
+        if str(item.get("media_type") or "") != media_type:
+            continue
+        if (
+            season
+            and media_type == "tv"
+            and str(item.get("tv_scope") or "") == "season"
+            and item.get("tv_season_number") not in (None, season)
+        ):
+            continue
+        matched.append(
+            {
+                "id": item.get("id"),
+                "title": item.get("title"),
+                "tv_scope": item.get("tv_scope"),
+                "tv_season_number": item.get("tv_season_number"),
+                "is_active": item.get("is_active"),
+            }
+        )
+    return matched
+
+
+def _transfer_hits(
+    client: "Client",
+    *,
+    tmdb_id: int,
+    title: str,
+    folder_name: str,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    queries = [text for text in (title, folder_name) if str(text or "").strip()]
+    for query in queries:
+        logs = client.request("GET", "/api/logs", query={"q": query, "limit": 30})
+        for row in (logs.get("items") or []) if isinstance(logs, dict) else []:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("action") or "") != "transfer.save_to_folder":
+                continue
+            if str(row.get("status") or "") != "success":
+                continue
+            extra = _parse_extra(row.get("extra"))
+            extra_tmdb = extra.get("tmdb_id")
+            message = str(row.get("message") or "")
+            title_hit = bool(title) and title in message
+            folder_hit = bool(folder_name) and folder_name in message
+            tmdb_hit = extra_tmdb not in (None, "") and int(extra_tmdb) == int(tmdb_id)
+            if not (tmdb_hit or title_hit or folder_hit):
+                continue
+            key = f"{message}:{row.get('created_at')}"
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(
+                {
+                    "message": message,
+                    "created_at": row.get("created_at"),
+                    "folder_name": extra.get("folder_name") or folder_name,
+                }
+            )
+    if folder_name:
+        recent = client.request(
+            "GET", "/api/pan115/transfer/status", query={"folder_name": folder_name}
+        )
+        result = recent.get("recent_result") if isinstance(recent, dict) else None
+        if isinstance(result, dict) and str(result.get("status") or "") == "success":
+            message = str(result.get("message") or "")
+            key = f"{message}:{result.get('created_at')}"
+            if key not in seen:
+                seen.add(key)
+                hits.append(
+                    {
+                        "message": message,
+                        "created_at": result.get("created_at"),
+                        "folder_name": folder_name,
+                    }
+                )
+    return hits
+
+
+def lookup_holdings(
+    client: "Client",
+    *,
+    tmdb_id: int,
+    media_type: str,
+    title: str = "",
+    folder_name: str = "",
+    season: int | None = None,
+    check_transfer: bool = True,
+) -> dict[str, Any]:
+    body = {"items": [{"media_type": media_type, "tmdb_id": int(tmdb_id)}]}
+    emby = _status_entry(
+        client.request("POST", "/api/search/emby/status-map", body=body),
+        media_type,
+        tmdb_id,
+    )
+    feiniu = _status_entry(
+        client.request("POST", "/api/search/feiniu/status-map", body=body),
+        media_type,
+        tmdb_id,
+    )
+    in_library, libraries = _library_flags(emby, feiniu)
+    subscriptions = client.request(
+        "GET", "/api/subscriptions", query={"skip_poster_enrich": "true"}
+    )
+    matched_subs = _match_subscriptions(
+        (subscriptions.get("items") or []) if isinstance(subscriptions, dict) else [],
+        tmdb_id,
+        media_type,
+        season,
+    )
+    transfers = (
+        _transfer_hits(client, tmdb_id=tmdb_id, title=title, folder_name=folder_name)
+        if check_transfer
+        else []
+    )
+    reasons: list[str] = []
+    label = title or folder_name or f"{media_type}:{tmdb_id}"
+    if in_library:
+        lib_text = "、".join("飞牛影视" if item == "feiniu" else "Emby" for item in libraries)
+        reasons.append(f"《{label}》已经在{lib_text}库中")
+    if transfers:
+        reasons.append(f"《{label}》最近已经转存成功")
+    if matched_subs:
+        reasons.append(f"《{label}》已经在订阅中")
+    prompt = ""
+    if reasons:
+        prompt = "；".join(reasons) + "。先告诉用户，等用户明确确认后再继续。"
+    return {
+        "tmdb_id": int(tmdb_id),
+        "media_type": media_type,
+        "title": title,
+        "in_library": in_library,
+        "libraries": libraries,
+        "subscribed": bool(matched_subs),
+        "subscriptions": matched_subs,
+        "transferred": bool(transfers),
+        "transfers": transfers[:5],
+        "emby": emby,
+        "feiniu": feiniu,
+        "needs_confirmation": bool(reasons),
+        "prompt": prompt,
+    }
+
+
+def annotate_search(client: "Client", payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        return payload
+    rows = payload.get("results") or payload.get("items") or []
+    subscriptions = client.request(
+        "GET", "/api/subscriptions", query={"skip_poster_enrich": "true"}
+    )
+    sub_rows = (subscriptions.get("items") or []) if isinstance(subscriptions, dict) else []
+    holdings: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        media_type = str(item.get("media_type") or "")
+        tmdb_id = int(item.get("tmdb_id") or item.get("id") or 0)
+        if media_type not in {"movie", "tv"} or tmdb_id <= 0:
+            continue
+        title = str(item.get("title") or item.get("name") or "")
+        emby = (payload.get("emby_status_map") or {}).get(f"{media_type}:{tmdb_id}") or {}
+        feiniu = (payload.get("feiniu_status_map") or {}).get(f"{media_type}:{tmdb_id}") or {}
+        in_library, libraries = _library_flags(
+            emby if isinstance(emby, dict) else {},
+            feiniu if isinstance(feiniu, dict) else {},
+        )
+        matched_subs = _match_subscriptions(sub_rows, tmdb_id, media_type)
+        notice_parts = []
+        if in_library:
+            notice_parts.append("已在库")
+        if matched_subs:
+            notice_parts.append("已订阅")
+        holdings.append(
+            {
+                "tmdb_id": tmdb_id,
+                "media_type": media_type,
+                "title": title,
+                "in_library": in_library,
+                "libraries": libraries,
+                "subscribed": bool(matched_subs),
+                "notice": "，".join(notice_parts),
+            }
+        )
+    payload["holdings"] = holdings
+    payload["holdings_hint"] = "转存或订阅前必须看 holdings。已在库、已转存或已订阅时先提示用户，不要直接执行。"
+    return payload
+
+
+def block_if_held(holdings: dict[str, Any], action: str) -> dict[str, Any] | None:
+    if not holdings.get("needs_confirmation"):
+        return None
+    return {
+        "ok": False,
+        "needs_confirmation": True,
+        "action": action,
+        "prompt": holdings.get("prompt") or "该片已在库、已转存或已订阅，请先询问用户。",
+        "holdings": holdings,
+        "hint": f"用户明确确认后，再用 --force 重新执行 {action}。",
+    }
+
+
 def dispatch(args: argparse.Namespace) -> Any:
     if args.command == "self-check":
         return cmd_self_check()
@@ -491,9 +743,31 @@ def dispatch(args: argparse.Namespace) -> Any:
 
     client.ensure_login()
     if args.command == "search":
-        return client.request("GET", "/api/search", query={"query": args.query, "page": args.page})
+        payload = client.request("GET", "/api/search", query={"query": args.query, "page": args.page})
+        return annotate_search(client, payload)
     if args.command == "detail":
-        return client.request("GET", f"/api/search/{args.media_type}/{args.tmdb_id}")
+        detail = client.request("GET", f"/api/search/{args.media_type}/{args.tmdb_id}")
+        title = ""
+        if isinstance(detail, dict):
+            title = str(detail.get("title") or detail.get("name") or "")
+        holdings = lookup_holdings(
+            client,
+            tmdb_id=args.tmdb_id,
+            media_type=args.media_type,
+            title=title,
+        )
+        if isinstance(detail, dict):
+            detail["holdings"] = holdings
+        return detail
+    if args.command == "holdings":
+        return lookup_holdings(
+            client,
+            tmdb_id=args.tmdb_id,
+            media_type=args.media_type,
+            title=args.title,
+            folder_name=args.folder_name,
+            season=args.season,
+        )
     if args.command == "resources":
         return client.request(
             "GET",
@@ -522,7 +796,20 @@ def dispatch(args: argparse.Namespace) -> Any:
         if args.media_type == "tv" and args.season:
             payload["tv_scope"] = "season"
             payload["tv_season_number"] = args.season
-        return client.request("POST", "/api/subscriptions", body=payload)
+        holdings = lookup_holdings(
+            client,
+            tmdb_id=args.tmdb_id,
+            media_type=args.media_type,
+            title=args.title,
+            season=args.season,
+        )
+        blocked = None if args.force else block_if_held(holdings, "subscribe")
+        if blocked:
+            return blocked
+        result = client.request("POST", "/api/subscriptions", body=payload)
+        if isinstance(result, dict):
+            result["holdings"] = holdings
+        return result
     if args.command == "unsubscribe":
         return client.request("DELETE", f"/api/subscriptions/{args.subscription_id}")
     if args.command == "run-subscriptions":
@@ -540,16 +827,27 @@ def dispatch(args: argparse.Namespace) -> Any:
     if args.command == "cancel-subscriptions":
         return client.request("POST", "/api/subscriptions/actions/run/cancel")
     if args.command == "transfer":
+        holdings = lookup_holdings(
+            client,
+            tmdb_id=args.tmdb_id,
+            media_type=args.media_type,
+            title=args.title or args.folder_name,
+            folder_name=args.folder_name,
+        )
+        blocked = None if args.force else block_if_held(holdings, "transfer")
+        if blocked:
+            return blocked
         payload = {
             "share_url": args.share_url,
             "folder_name": args.folder_name,
             "receive_code": args.receive_code,
+            "tmdb_id": args.tmdb_id,
+            "media_type": args.media_type,
         }
-        if args.tmdb_id:
-            payload["tmdb_id"] = args.tmdb_id
-        if args.media_type:
-            payload["media_type"] = args.media_type
-        return client.request("POST", "/api/pan115/share/save-to-folder", body=payload)
+        result = client.request("POST", "/api/pan115/share/save-to-folder", body=payload)
+        if isinstance(result, dict):
+            result["holdings"] = holdings
+        return result
     if args.command == "offline":
         return client.request("POST", "/api/pan115/offline/task", body={"url": args.url})
     if args.command == "files":
@@ -595,7 +893,10 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
-        print_json(dispatch(args))
+        payload = dispatch(args)
+        print_json(payload)
+        if isinstance(payload, dict) and payload.get("action") in {"transfer", "subscribe"} and payload.get("needs_confirmation"):
+            return 2
         return 0
     except Ms115Error as exc:
         print_json({"ok": False, "error": str(exc)})

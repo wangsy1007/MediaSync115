@@ -7,6 +7,7 @@
 ```bash
 python3 scripts/ms115 search 沙丘
 python3 scripts/ms115 detail movie 438631
+python3 scripts/ms115 holdings movie 438631 --title '沙丘'
 python3 scripts/ms115 resources movie 438631
 python3 scripts/ms115 resources tv 1399 --season 1
 ```
@@ -17,9 +18,11 @@ python3 scripts/ms115 resources tv 1399 --season 1
 python3 scripts/ms115 transfer \
   --share-url 'https://115.com/s/xxxx' \
   --folder-name '沙丘 (2021)' \
+  --title '沙丘' \
   --receive-code 'abcd' \
   --tmdb-id 438631 \
   --media-type movie
+# 若返回 needs_confirmation，先告诉用户已在库/已转存/已订阅；用户确认后再加 --force
 
 python3 scripts/ms115 offline --url 'magnet:?xt=urn:btih:...'
 python3 scripts/ms115 api GET /api/pan115/offline/tasks

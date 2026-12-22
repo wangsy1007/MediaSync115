@@ -1,6 +1,6 @@
 ---
 name: ms115
-description: Operate a running MediaSync115 (MS115) instance through its HTTP API. Use when the user asks to search movies or TV, find 115 or magnet resources, transfer or offline-download, manage subscriptions, run archive or STRM generation, inspect logs, or control scheduler, workflow, Emby, and Feiniu sync. Do not use this skill to change passwords, cookies, API keys, tokens, or other credentials.
+description: Operate a running MediaSync115 (MS115) instance through its HTTP API. Use when the user asks to search movies or TV, find 115 or magnet resources, transfer or offline-download, manage subscriptions, run archive or STRM generation, inspect logs, or control scheduler, workflow, Emby, and Feiniu sync. Before transferring or subscribing, check whether the title is already in the library, already transferred, or already subscribed, and tell the user first. Do not use this skill to change passwords, cookies, API keys, tokens, or other credentials.
 ---
 
 # MediaSync115 Skill
@@ -51,23 +51,28 @@ python3 scripts/ms115 login
 
 ### 找片并转存
 
-1. `search` 拿到 `tmdb_id` 和 `media_type`
+1. `search` 拿到 `tmdb_id` 和 `media_type`，并查看返回里的 `holdings`
 2. 多个同名结果时先问用户，不要猜
-3. `resources` 查看资源
-4. 选一条有分享链接的 115 资源，`transfer`
-5. 转存完成后如需立刻入库，再执行 `archive scan` 和 `strm generate`
+3. 转存前必须再执行 `holdings`，核对是否已在库、已转存成功、已订阅
+4. 只要其中任意一项成立，先用中文告诉用户，例如“《九品芝麻官》已经在飞牛影视库中，最近也转存成功过”。停下来等用户确认，不要直接转存
+5. 用户明确说继续后，才可以 `resources` 选资源，并用 `transfer --force`
+6. 转存完成后如需立刻入库，再执行 `archive scan` 和 `strm generate`
 
 ```bash
 python3 scripts/ms115 search 沙丘
+python3 scripts/ms115 holdings movie 438631 --title '沙丘'
 python3 scripts/ms115 resources movie 438631
-python3 scripts/ms115 transfer --share-url 'https://115.com/s/xxxx' --folder-name '沙丘 (2021)' --tmdb-id 438631 --media-type movie
+python3 scripts/ms115 transfer --share-url 'https://115.com/s/xxxx' --folder-name '沙丘 (2021)' --title '沙丘' --tmdb-id 438631 --media-type movie
 ```
 
-没有可用 115 资源时，改用磁力/ED2K：`offline --url 'magnet:...'`
+`transfer` 和 `subscribe` 默认会自己再查一遍。若返回 `needs_confirmation: true`，把 `prompt` 原意告诉用户，不要改用 `--force` 或原始 API 绕过。
+
+没有可用 115 资源时，改用磁力/ED2K：`offline --url 'magnet:...'`。离线前同样先查 `holdings`。
 
 ### 订阅
 
 ```bash
+python3 scripts/ms115 holdings tv 1399 --title '权力的游戏' --season 1
 python3 scripts/ms115 subscribe --tmdb-id 1399 --media-type tv --title '权力的游戏' --season 1
 python3 scripts/ms115 subscriptions
 python3 scripts/ms115 run-subscriptions --channel all
@@ -75,7 +80,7 @@ python3 scripts/ms115 subscription-status
 python3 scripts/ms115 cancel-subscriptions
 ```
 
-剧集可加 `--season`。批量订阅时逐条创建，再统一 `run-subscriptions`。
+剧集可加 `--season`。已在库、已转存或已订阅时先提示用户。批量订阅时逐条检查，再统一 `run-subscriptions`。
 
 ### 归档与 STRM
 
@@ -102,6 +107,7 @@ python3 scripts/ms115 settings set subscription_enabled=true
 ## 执行规则
 
 - 先搜索确认作品，再转存或订阅
+- 转存、订阅、离线前必须检查是否已在库、已转存成功、已订阅；有则先提示用户并等待确认
 - 转存、订阅扫描、归档、STRM 都可能是后台任务，随后查 status/tasks
 - 115 请求保持克制，失败时换下一条资源，不要并发打满
 - 回复用中文说明结果；不要输出密钥

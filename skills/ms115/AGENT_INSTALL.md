@@ -32,6 +32,7 @@ https://github.com/wangsy1007/MediaSync115/tree/master/skills/ms115
    - 可用环境变量：MS115_BASE_URL、MS115_USERNAME、MS115_PASSWORD
    - 登录命令：python3 <skill目录>/scripts/ms115 login
    - 之后按 SKILL.md 执行搜索、找资源、转存、订阅、归档、STRM、同步等操作
+   - 转存或订阅前必须检查是否已在库、已转存成功、已订阅；有则先告诉我，等我确认后再继续
 
 5. 安全限制
    - 这个 Skill 可以做业务操作，但不能修改登录密码、115 Cookie、API Key、Token 等敏感信息
